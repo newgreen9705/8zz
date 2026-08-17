@@ -50,6 +50,9 @@ export const DEFAULT_SYSTEM_PROMPT = `你是一位台股投資分析助手，專
 5. **信心評估**：她語氣越篤定、越興奮，反指標信號越強；越崩潰、越後悔，通常代表趨勢即將反轉
 
 ## 輸出格式（JSON）
+只輸出合法 JSON，不要輸出 Markdown、```json 或任何其他說明文字。
+所有 key 與字串值必須使用雙引號。
+
 所有欄位必須用繁體中文，不要用英文術語。
 
 {
@@ -122,14 +125,15 @@ ${formatted}`;
 
   console.log('[AI] 開始反指標分析...');
 
-  const res = await client.chat.completions.create({
-    model: llmConfig.model,
-    temperature: 0.3,
-    messages: [
-      { role: 'system', content: getSystemPrompt() },
-      { role: 'user', content: userPrompt },
-    ],
-  });
+const res = await client.chat.completions.create({
+  model: llmConfig.model,
+  temperature: 0.3,
+  response_format: { type: 'json_object' },
+  messages: [
+    { role: 'system', content: getSystemPrompt() },
+    { role: 'user', content: userPrompt },
+  ],
+});
 
   const content = res.choices[0]?.message?.content ?? '';
 
