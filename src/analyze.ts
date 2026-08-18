@@ -161,14 +161,10 @@ ${formatted}`;
 
   console.log('[AI] 開始反指標分析...');
 
-  const res = await client.chat.completions.create({
-    model: llmConfig.model,
-    temperature: 0.3,
-
-    // 要求 Groq 強制以 JSON Object 格式回傳
-    response_format: { type: 'json_object' },
-
-    messages: [
+const res = await client.chat.completions.create({
+  model: llmConfig.model,
+  temperature: 0.3,
+  messages: [
       {
         role: 'system',
         content: getSystemPrompt(),
