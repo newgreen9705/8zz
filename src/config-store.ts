@@ -1,18 +1,24 @@
 /**
- * Persistent configuration store.
+ * DB-backed config store with environment fallback + in-memory cache.
+ *
+ * 優先順序：
+ *
+ *   SQLite DB
+ *      ↓
+ *   Environment Variable
+ *      ↓
+ *   Default Value
+ *
+ * Web UI writes here.
+ * Cron / worker reads here.
  *
  * IMPORTANT:
- * This file stores configuration in SQLite through getDb().
+ * 前端設定頁可能會把 API Key / Token 顯示成：
  *
- * On Render, the SQLite database itself MUST be located on persistent
- * storage (for example /var/data) by setting:
+ *   gsk_xxxxxxxxx***
  *
- *   DATA_DIR=/var/data
- *
- * and attaching a Render Persistent Disk to that mount path.
- *
- * Without persistent storage, Render may delete the SQLite database
- * when the service restarts / redeploys / spins down.
+ * 這種遮罩值絕對不能重新寫回 DB，
+ * 否則會把原本有效的 API Key 覆蓋掉。
  */
 
 import { getDb } from './db.js';
@@ -23,7 +29,7 @@ export interface ConfigEntry {
 }
 
 /**
- * All configuration keys supported by the application.
+ * 所有允許的設定 Key。
  */
 const CONFIG_KEYS = [
   'APIFY_TOKEN',
@@ -59,10 +65,10 @@ const CONFIG_KEYS = [
 export type ConfigKey = typeof CONFIG_KEYS[number];
 
 /**
- * Default values.
+ * 預設值。
  *
- * Environment variables still override these defaults,
- * but database values take priority over environment variables.
+ * 注意：
+ * DB > ENV > DEFAULT
  */
 const DEFAULTS: Partial<Record<ConfigKey, string>> = {
   LLM_BASE_URL: 'https://api.deepinfra.com/v1/openai',
@@ -71,17 +77,20 @@ const DEFAULTS: Partial<Record<ConfigKey, string>> = {
 };
 
 /**
- * In-memory cache.
+ * 記憶體快取。
  *
- * The cache is only an optimization.
- * SQLite remains the source of truth.
+ * SQLite 才是實際資料來源。
+ * cache 只是減少頻繁讀取 SQLite。
  */
 let cache: Map<string, string> | null = null;
 
+/**
+ * 每次設定變更時增加版本號。
+ */
 let cacheVersion = 0;
 
 /**
- * Make sure the config table exists.
+ * 確保 config table 存在。
  */
 export function initConfigTable(): void {
   const db = getDb();
@@ -95,60 +104,86 @@ export function initConfigTable(): void {
 }
 
 /**
- * Check whether a string is a masked value produced by the web UI.
+ * 判斷一個值是否為前端顯示用的遮罩值。
  *
- * Examples:
+ * 例如：
+ *
  *   gsk_abc123***
- *   apify_abc***
- *   12345***
+ *   sk-abc123***
+ *   abc123***
  *
- * We must NEVER overwrite a real secret with a masked value.
+ * 如果收到這種值，
+ * 不應該把它當成真正的 API Key 儲存。
  */
-function isMaskedValue(value: string): boolean {
-  const trimmed = value.trim();
+function isMaskedValue(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
 
-  return (
-    trimmed.length > 0 &&
-    trimmed.endsWith('***')
+  const normalized = value.trim();
+
+  if (!normalized) {
+    return false;
+  }
+
+  return normalized.endsWith('***');
+}
+
+/**
+ * 判斷是否為有效的 Config Key。
+ */
+function isConfigKey(
+  key: string,
+): key is ConfigKey {
+  return CONFIG_KEYS.includes(
+    key as ConfigKey,
   );
 }
 
 /**
- * Get an environment fallback.
+ * 取得 Environment Variable。
  */
-function getEnvValue(key: ConfigKey): string {
-  return process.env[key]?.trim() || '';
+function getEnvValue(
+  key: ConfigKey,
+): string {
+  return (
+    process.env[key]?.trim() || ''
+  );
 }
 
 /**
- * Get default value.
+ * 取得 Default Value。
  */
-function getDefaultValue(key: ConfigKey): string {
+function getDefaultValue(
+  key: ConfigKey,
+): string {
   return DEFAULTS[key] ?? '';
 }
 
 /**
- * Resolve a value.
+ * 取得最終設定值。
  *
- * Priority:
+ * 優先順序：
  *
- *   1. SQLite
- *   2. Environment variable
- *   3. Default value
- *
- * Empty SQLite values do NOT override environment/default values.
+ *   SQLite
+ *   ↓
+ *   Environment Variable
+ *   ↓
+ *   Default
  */
 function resolveValue(
   key: ConfigKey,
   dbValue?: string,
 ): string {
-  const value = dbValue?.trim();
+  const databaseValue =
+    dbValue?.trim() || '';
 
-  if (value) {
-    return value;
+  if (databaseValue) {
+    return databaseValue;
   }
 
-  const envValue = getEnvValue(key);
+  const envValue =
+    getEnvValue(key);
 
   if (envValue) {
     return envValue;
@@ -158,23 +193,36 @@ function resolveValue(
 }
 
 /**
- * Get one configuration value.
+ * 取得單一設定。
  */
-export function getConfig(key: ConfigKey): string {
+export function getConfig(
+  key: ConfigKey,
+): string {
   loadCache();
 
-  const dbValue = cache!.get(key);
+  const dbValue =
+    cache!.get(key);
 
-  return resolveValue(key, dbValue);
+  return resolveValue(
+    key,
+    dbValue,
+  );
 }
 
 /**
- * Get all configuration values.
+ * 取得全部設定。
  */
-export function getAllConfig(): Record<ConfigKey, string> {
+export function getAllConfig(): Record<
+  ConfigKey,
+  string
+> {
   loadCache();
 
-  const result = {} as Record<ConfigKey, string>;
+  const result =
+    {} as Record<
+      ConfigKey,
+      string
+    >;
 
   for (const key of CONFIG_KEYS) {
     result[key] = resolveValue(
@@ -187,22 +235,27 @@ export function getAllConfig(): Record<ConfigKey, string> {
 }
 
 /**
- * Save one configuration value.
+ * 設定單一值。
  *
- * IMPORTANT:
- * If the frontend sends a masked secret such as:
+ * 注意：
  *
- *   gsk_xxxxx***
+ * 如果前端送來：
  *
- * we ignore that value instead of overwriting
- * the real secret stored in SQLite.
+ *   gsk_xxxxxxxxx***
+ *
+ * 代表這是遮罩後的舊 Key。
+ *
+ * 這時直接忽略，
+ * 避免覆蓋 DB 裡真正有效的 Key。
  */
 export function setConfig(
   key: ConfigKey,
   value: string,
 ): void {
-  if (!CONFIG_KEYS.includes(key)) {
-    throw new Error(`Invalid config key: ${key}`);
+  if (!isConfigKey(key)) {
+    throw new Error(
+      `Invalid config key: ${key}`,
+    );
   }
 
   const normalizedValue =
@@ -211,20 +264,13 @@ export function setConfig(
       : String(value ?? '').trim();
 
   /**
-   * Never save masked values.
-   *
-   * This prevents a very common problem where:
-   *
-   * Web UI loads:
-   *   gsk_abcdef***
-   *
-   * User clicks Save:
-   *   SQLite gets gsk_abcdef***
-   *
-   * After restart:
-   *   API authentication fails.
+   * 不允許遮罩值覆蓋真正的 Secret。
    */
   if (isMaskedValue(normalizedValue)) {
+    console.log(
+      `[CONFIG] Ignored masked value for ${key}`,
+    );
+
     return;
   }
 
@@ -233,10 +279,14 @@ export function setConfig(
   initConfigTable();
 
   db.prepare(`
-    INSERT INTO config (key, value)
+    INSERT INTO config (
+      key,
+      value
+    )
     VALUES (?, ?)
     ON CONFLICT(key)
-    DO UPDATE SET value = excluded.value
+    DO UPDATE SET
+      value = excluded.value
   `).run(
     key,
     normalizedValue,
@@ -246,48 +296,77 @@ export function setConfig(
 }
 
 /**
- * Save multiple configuration values.
+ * 批次儲存多個設定。
  *
- * Masked values are ignored so that saving the settings page
- * does not destroy existing API keys/tokens.
+ * Web UI 儲存設定時通常會使用這個函式。
  */
 export function setConfigs(
-  entries: Partial<Record<ConfigKey, string>>,
+  entries: Partial<
+    Record<ConfigKey, string>
+  >,
 ): void {
   const db = getDb();
 
   initConfigTable();
 
-  const upsert = db.prepare(`
-    INSERT INTO config (key, value)
-    VALUES (?, ?)
-    ON CONFLICT(key)
-    DO UPDATE SET value = excluded.value
-  `);
+  const upsert =
+    db.prepare(`
+      INSERT INTO config (
+        key,
+        value
+      )
+      VALUES (?, ?)
+      ON CONFLICT(key)
+      DO UPDATE SET
+        value = excluded.value
+    `);
 
   db.transaction(() => {
-    for (const [rawKey, rawValue] of Object.entries(entries)) {
-      if (!CONFIG_KEYS.includes(rawKey as ConfigKey)) {
+    for (
+      const [key, rawValue]
+      of Object.entries(entries)
+    ) {
+      /**
+       * 忽略不存在的設定 Key。
+       */
+      if (!isConfigKey(key)) {
         continue;
       }
-
-      const key = rawKey as ConfigKey;
-
-      if (rawValue === undefined || rawValue === null) {
-        continue;
-      }
-
-      const value = String(rawValue).trim();
 
       /**
-       * Do not overwrite an existing secret with the
-       * masked value returned by the frontend.
+       * null / undefined 不寫入。
        */
-      if (isMaskedValue(value)) {
+      if (
+        rawValue === null ||
+        rawValue === undefined
+      ) {
         continue;
       }
 
-      upsert.run(key, value);
+      const value =
+        String(rawValue).trim();
+
+      /**
+       * 非常重要：
+       *
+       * 如果網頁送回：
+       *
+       *   gsk_xxxxx***
+       *
+       * 不要覆蓋原本真正的 Key。
+       */
+      if (isMaskedValue(value)) {
+        console.log(
+          `[CONFIG] Ignored masked value for ${key}`,
+        );
+
+        continue;
+      }
+
+      upsert.run(
+        key,
+        value,
+      );
     }
   })();
 
@@ -295,19 +374,21 @@ export function setConfigs(
 }
 
 /**
- * Delete a configuration value from SQLite.
+ * 刪除單一設定。
  *
- * After deletion, getConfig() will fall back to:
+ * 刪除後 getConfig() 會自動 fallback：
  *
- *   environment variable
+ *   Environment Variable
  *   ↓
- *   default value
+ *   Default
  */
 export function deleteConfig(
   key: ConfigKey,
 ): void {
-  if (!CONFIG_KEYS.includes(key)) {
-    throw new Error(`Invalid config key: ${key}`);
+  if (!isConfigKey(key)) {
+    throw new Error(
+      `Invalid config key: ${key}`,
+    );
   }
 
   const db = getDb();
@@ -322,9 +403,10 @@ export function deleteConfig(
 }
 
 /**
- * Delete all database configuration values.
+ * 清除所有 DB 設定。
  *
- * Environment variables/defaults will still work afterwards.
+ * 注意：
+ * Environment Variables 不會被刪除。
  */
 export function clearConfig(): void {
   const db = getDb();
@@ -339,9 +421,9 @@ export function clearConfig(): void {
 }
 
 /**
- * Check whether a configuration exists in SQLite.
+ * 判斷某設定是否真的存在於 SQLite。
  *
- * This does NOT consider environment variables.
+ * 不考慮 Environment Variable。
  */
 export function hasStoredConfig(
   key: ConfigKey,
@@ -352,14 +434,9 @@ export function hasStoredConfig(
 }
 
 /**
- * Get only the database-stored value.
+ * 取得 SQLite 裡實際儲存的值。
  *
- * This is useful for the web UI because it allows the UI
- * to distinguish:
- *
- *   stored value
- *   vs
- *   environment fallback
+ * 不會 fallback 到 ENV / DEFAULT。
  */
 export function getStoredConfig(
   key: ConfigKey,
@@ -370,7 +447,9 @@ export function getStoredConfig(
 }
 
 /**
- * Get all values stored in SQLite only.
+ * 取得所有 SQLite 儲存值。
+ *
+ * 不會 fallback 到 ENV / DEFAULT。
  */
 export function getStoredConfigMap(): Record<
   ConfigKey,
@@ -378,17 +457,22 @@ export function getStoredConfigMap(): Record<
 > {
   loadCache();
 
-  const result = {} as Record<ConfigKey, string>;
+  const result =
+    {} as Record<
+      ConfigKey,
+      string
+    >;
 
   for (const key of CONFIG_KEYS) {
-    result[key] = cache!.get(key) ?? '';
+    result[key] =
+      cache!.get(key) ?? '';
   }
 
   return result;
 }
 
 /**
- * Force reload configuration from SQLite.
+ * 強制重新載入 SQLite 設定。
  */
 export function reloadConfig(): void {
   cache = null;
@@ -396,7 +480,7 @@ export function reloadConfig(): void {
 }
 
 /**
- * Invalidate in-memory cache.
+ * 讓目前 cache 失效。
  */
 function invalidateCache(): void {
   cache = null;
@@ -404,24 +488,21 @@ function invalidateCache(): void {
 }
 
 /**
- * Current cache version.
- *
- * Useful for detecting configuration changes
- * without restarting the application.
+ * 取得目前設定版本。
  */
 export function getConfigVersion(): number {
   return cacheVersion;
 }
 
 /**
- * Get supported configuration keys.
+ * 取得所有合法設定 Key。
  */
 export function getConfigKeys(): readonly string[] {
   return CONFIG_KEYS;
 }
 
 /**
- * Load SQLite configuration into memory.
+ * 從 SQLite 載入設定到記憶體。
  */
 function loadCache(): void {
   if (cache) {
@@ -432,16 +513,20 @@ function loadCache(): void {
 
   const db = getDb();
 
-  const rows = db
-    .prepare(
-      'SELECT key, value FROM config',
-    )
-    .all() as ConfigEntry[];
+  const rows =
+    db
+      .prepare(`
+        SELECT
+          key,
+          value
+        FROM config
+      `)
+      .all() as ConfigEntry[];
 
   cache = new Map(
     rows
       .filter((row) =>
-        CONFIG_KEYS.includes(row.key as ConfigKey),
+        isConfigKey(row.key),
       )
       .map((row) => [
         row.key,
