@@ -4,14 +4,15 @@ import { mkdirSync } from 'fs';
 import { homedir } from 'os';
 
 /**
- * SQLite 資料庫位置
+ * SQLite 資料庫資料夾
  *
- * Render：
- *   建議設定 DATA_DIR=/var/data
+ * Render:
+ *   Dockerfile 已設定 DATA_DIR=/data
+ *   搭配 Render Persistent Disk 掛載 /data
  *
- * 本機開發：
- *   如果沒有設定 DATA_DIR，
- *   就使用 ~/.banini-tracker
+ * 本機開發:
+ *   如果沒有 DATA_DIR，
+ *   使用 ~/.banini-tracker
  */
 const DATA_DIR =
   process.env.DATA_DIR?.trim() ||
@@ -20,14 +21,25 @@ const DATA_DIR =
 let db: Database.Database | null = null;
 
 /**
- * 取得 SQLite Database
+ * 取得 SQLite Database。
+ *
+ * Database 採 singleton 模式，
+ * 整個程式只建立一個 SQLite connection。
  */
 export function getDb(): Database.Database {
   if (db) {
     return db;
   }
 
-  // 確保資料夾存在
+  /**
+   * 確保資料夾存在。
+   *
+   * Render:
+   *   /data
+   *
+   * 本機:
+   *   ~/.banini-tracker
+   */
   mkdirSync(DATA_DIR, {
     recursive: true,
   });
@@ -43,16 +55,25 @@ export function getDb(): Database.Database {
 
   const instance = new Database(dbPath);
 
-  // SQLite WAL 模式
+  /**
+   * WAL:
+   * 提升 SQLite 在讀寫同時進行時的穩定性。
+   */
   instance.pragma('journal_mode = WAL');
 
-  // 啟用 foreign key
+  /**
+   * 啟用 Foreign Key。
+   */
   instance.pragma('foreign_keys = ON');
 
-  // 等待 migration 完成
+  /**
+   * 執行資料庫 migration。
+   *
+   * 如果 migration 失敗，
+   * 不會把錯誤的 connection 放進全域 db。
+   */
   migrate(instance);
 
-  // 只在 migrate 成功後才設定全域 DB
   db = instance;
 
   console.log(
@@ -63,7 +84,10 @@ export function getDb(): Database.Database {
 }
 
 /**
- * Database migration
+ * 建立 / 更新資料庫結構。
+ *
+ * CREATE TABLE IF NOT EXISTS
+ * 不會刪除既有資料。
  */
 function migrate(
   db: Database.Database,
@@ -106,7 +130,8 @@ function migrate(
 
     CREATE TABLE IF NOT EXISTS price_snapshots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      prediction_id INTEGER NOT NULL REFERENCES predictions(id),
+      prediction_id INTEGER NOT NULL
+        REFERENCES predictions(id),
       day_number INTEGER NOT NULL,
       date TEXT NOT NULL,
       open_price REAL NOT NULL,
@@ -140,6 +165,19 @@ function migrate(
       sent_at TEXT NOT NULL
     );
 
+    /**
+     * 系統設定。
+     *
+     * config-store.ts 會使用這張表儲存：
+     *
+     *   LLM_API_KEY
+     *   LLM_MODEL
+     *   LLM_BASE_URL
+     *   LINE_TO
+     *   LINE_CHANNEL_ACCESS_TOKEN
+     *   APIFY_TOKEN
+     *   ...
+     */
     CREATE TABLE IF NOT EXISTS config (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL DEFAULT ''
@@ -148,14 +186,21 @@ function migrate(
 }
 
 /**
- * 關閉 Database
+ * 關閉 SQLite。
+ *
+ * 主要提供：
+ *   - 測試
+ *   - 程式正常關閉
+ *   - 未來 graceful shutdown
  */
 export function closeDb(): void {
-  if (db) {
-    try {
-      db.close();
-    } finally {
-      db = null;
-    }
+  if (!db) {
+    return;
+  }
+
+  try {
+    db.close();
+  } finally {
+    db = null;
   }
 }
