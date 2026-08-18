@@ -3,30 +3,71 @@ import { join } from 'path';
 import { mkdirSync } from 'fs';
 import { homedir } from 'os';
 
-const DATA_DIR = process.env.DATA_DIR || join(homedir(), '.banini-tracker');
+/**
+ * SQLite 資料庫位置
+ *
+ * Render：
+ *   建議設定 DATA_DIR=/var/data
+ *
+ * 本機開發：
+ *   如果沒有設定 DATA_DIR，
+ *   就使用 ~/.banini-tracker
+ */
+const DATA_DIR =
+  process.env.DATA_DIR?.trim() ||
+  join(homedir(), '.banini-tracker');
 
 let db: Database.Database | null = null;
 
+/**
+ * 取得 SQLite Database
+ */
 export function getDb(): Database.Database {
-  if (db) return db;
+  if (db) {
+    return db;
+  }
 
-  mkdirSync(DATA_DIR, { recursive: true });
+  // 確保資料夾存在
+  mkdirSync(DATA_DIR, {
+    recursive: true,
+  });
 
-  const dbPath = join(DATA_DIR, 'banini.db');
+  const dbPath = join(
+    DATA_DIR,
+    'banini.db',
+  );
+
+  console.log(
+    `[DB] SQLite path: ${dbPath}`,
+  );
+
   const instance = new Database(dbPath);
 
+  // SQLite WAL 模式
   instance.pragma('journal_mode = WAL');
+
+  // 啟用 foreign key
   instance.pragma('foreign_keys = ON');
 
+  // 等待 migration 完成
   migrate(instance);
 
-  // 只在 migrate 成功後才設值
+  // 只在 migrate 成功後才設定全域 DB
   db = instance;
+
+  console.log(
+    '[DB] SQLite database ready',
+  );
 
   return db;
 }
 
-function migrate(db: Database.Database): void {
+/**
+ * Database migration
+ */
+function migrate(
+  db: Database.Database,
+): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS posts (
       id TEXT PRIMARY KEY,
@@ -98,12 +139,23 @@ function migrate(db: Database.Database): void {
       error_message TEXT,
       sent_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS config (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL DEFAULT ''
+    );
   `);
 }
 
+/**
+ * 關閉 Database
+ */
 export function closeDb(): void {
   if (db) {
-    db.close();
-    db = null;
+    try {
+      db.close();
+    } finally {
+      db = null;
+    }
   }
 }
