@@ -9,7 +9,7 @@ import { serve } from '@hono/node-server';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { isInitialized, setupAdmin, login, logout, validateSession } from './auth.js';
 import { getAllConfig, setConfigs, getConfigKeys, getConfig, type ConfigKey } from './config-store.js';
-import { fetchFacebookPosts } from './facebook.js';
+import { fetchFacebookPosts, validateApifyToken, } from './facebook.js';
 import { getRecentRuns, getRecentNotifications } from './run-logger.js';
 import { analyzePosts, DEFAULT_SYSTEM_PROMPT } from './analyze.js';
 import { createNotifiers, type ReportData, type PostSummary } from './notifiers/index.js';
@@ -109,87 +109,222 @@ app.get('/api/default-prompt', requireAuth, (c) => {
 });
 
 // Test pipeline (SSE streaming)
+
+// Test pipeline (SSE streaming)
 app.get('/api/test', requireAuth, (c) => {
   const FB_PAGE_URL = 'https://www.facebook.com/DieWithoutBang/';
 
   return streamSSE(c, async (stream) => {
-    const send = async (step: string, status: 'ok' | 'fail' | 'info', detail: string) => {
-      await stream.writeSSE({ data: JSON.stringify({ step, status, detail }) });
+    const send = async (
+      step: string,
+      status: 'ok' | 'fail' | 'info',
+      detail: string,
+    ) => {
+      await stream.writeSSE({
+        data: JSON.stringify({ step, status, detail }),
+      });
     };
 
-    const apifyToken = getConfig('APIFY_TOKEN');
-    const llmApiKey = getConfig('LLM_API_KEY');
-    if (!apifyToken) { await send('config', 'fail', 'APIFY_TOKEN 未設定'); return; }
-    if (!llmApiKey) { await send('config', 'fail', 'LLM_API_KEY 未設定'); return; }
-    await send('config', 'ok', '設定檢查通過');
+    const apifyToken = getConfig('APIFY_TOKEN')?.trim();
+    const llmApiKey = getConfig('LLM_API_KEY')?.trim();
 
-    let post: any;
-    try {
-      await send('fetch', 'info', '正在抓取貼文...');
-      const posts = await fetchFacebookPosts(FB_PAGE_URL, apifyToken, 1);
-      if (posts.length === 0) { await send('fetch', 'fail', '沒有抓到貼文'); return; }
-      post = posts[0];
-      const preview = (post.text || '（純圖片）').slice(0, 80);
-      await send('fetch', 'ok', preview);
-    } catch (err: any) {
-      await send('fetch', 'fail', err.message); return;
-    }
-
-    let analysis: any;
-    try {
-      await send('analyze', 'info', '正在進行 AI 分析...');
-      const localTime = new Date(post.timestamp).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
-      let content = `[Facebook] ${post.text}`;
-      if (post.ocrText) content += `\n[圖片 OCR] ${post.ocrText}`;
-      if (post.captionText) content += `\n[影片轉錄] ${post.captionText}`;
-      analysis = await analyzePosts(
-        [{ text: content, timestamp: localTime, isToday: true }],
-        {
-          baseUrl: getConfig('LLM_BASE_URL') || 'https://api.deepinfra.com/v1/openai',
-          apiKey: llmApiKey,
-          model: getConfig('LLM_MODEL') || 'MiniMaxAI/MiniMax-M2.5',
-        },
-      );
-      await send('analyze', 'ok', analysis.summary || '分析完成');
-    } catch (err: any) {
-      await send('analyze', 'fail', err.message); return;
-    }
-
-    const notifiers = createNotifiers();
-    if (notifiers.length === 0) {
-      await send('notify', 'fail', '未設定任何通知管道（Telegram / Discord / LINE）');
+    // 1. 檢查設定
+    if (!apifyToken) {
+      await send('config', 'fail', 'APIFY_TOKEN 未設定');
       return;
     }
-    await send('notify', 'info', `正在推送至 ${notifiers.map(n => n.name).join(', ')}...`);
+
+    if (!llmApiKey) {
+      await send('config', 'fail', 'LLM_API_KEY 未設定');
+      return;
+    }
+
+    // 2. 真正驗證 Apify Token
+    try {
+      await send('config', 'info', '正在驗證 Apify Token...');
+
+      await validateApifyToken(apifyToken);
+
+      await send('config', 'ok', 'Apify Token 驗證成功');
+    } catch (err: any) {
+      await send(
+        'config',
+        'fail',
+        err.message || 'Apify Token 驗證失敗',
+      );
+      return;
+    }
+
+    // 3. 抓取 Facebook 貼文
+    let post: any;
+
+    try {
+      await send('fetch', 'info', '正在抓取 Facebook 貼文...');
+
+      const posts = await fetchFacebookPosts(
+        FB_PAGE_URL,
+        apifyToken,
+        1,
+      );
+
+      if (posts.length === 0) {
+        await send('fetch', 'fail', '沒有抓到貼文');
+        return;
+      }
+
+      post = posts[0];
+
+      const preview = (post.text || '（純圖片）').slice(0, 80);
+
+      await send('fetch', 'ok', preview);
+
+    } catch (err: any) {
+      await send(
+        'fetch',
+        'fail',
+        err.message || 'Facebook 貼文抓取失敗',
+      );
+      return;
+    }
+
+    // 4. AI 分析
+    let analysis: any;
+
+    try {
+      await send('analyze', 'info', '正在進行 AI 分析...');
+
+      const localTime = new Date(post.timestamp).toLocaleString(
+        'zh-TW',
+        { timeZone: 'Asia/Taipei' },
+      );
+
+      let content = `[Facebook] ${post.text}`;
+
+      if (post.ocrText) {
+        content += `\n[圖片 OCR] ${post.ocrText}`;
+      }
+
+      if (post.captionText) {
+        content += `\n[影片轉錄] ${post.captionText}`;
+      }
+
+      analysis = await analyzePosts(
+        [
+          {
+            text: content,
+            timestamp: localTime,
+            isToday: true,
+          },
+        ],
+        {
+          baseUrl:
+            getConfig('LLM_BASE_URL') ||
+            'https://api.deepinfra.com/v1/openai',
+
+          apiKey: llmApiKey,
+
+          model:
+            getConfig('LLM_MODEL') ||
+            'MiniMaxAI/MiniMax-M2.5',
+        },
+      );
+
+      await send(
+        'analyze',
+        'ok',
+        analysis.summary || '分析完成',
+      );
+
+    } catch (err: any) {
+      await send(
+        'analyze',
+        'fail',
+        err.message || 'AI 分析失敗',
+      );
+      return;
+    }
+
+    // 5. Telegram / Discord / LINE 通知
+    const notifiers = createNotifiers();
+
+    if (notifiers.length === 0) {
+      await send(
+        'notify',
+        'fail',
+        '未設定任何通知管道（Telegram / Discord / LINE）',
+      );
+      return;
+    }
+
+    await send(
+      'notify',
+      'info',
+      `正在推送至 ${notifiers.map(n => n.name).join(', ')}...`,
+    );
+
     const postSummary: PostSummary = {
       source: 'facebook',
-      timestamp: new Date(post.timestamp).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' }),
+
+      timestamp: new Date(post.timestamp).toLocaleString(
+        'zh-TW',
+        { timeZone: 'Asia/Taipei' },
+      ),
+
       isToday: true,
+
       text: (post.text || '').slice(0, 60),
+
       url: post.url,
     };
+
     const reportData: ReportData = {
-      analysis, postCount: { fb: 1 }, posts: [postSummary], isFallback: false,
+      analysis,
+      postCount: { fb: 1 },
+      posts: [postSummary],
+      isFallback: false,
     };
-    const results = await Promise.allSettled(notifiers.map((n) => n.send(reportData)));
+
+    const results = await Promise.allSettled(
+      notifiers.map(n => n.send(reportData)),
+    );
+
     const sent: string[] = [];
     const failed: string[] = [];
+
     for (let i = 0; i < results.length; i++) {
       if (results[i].status === 'fulfilled') {
         sent.push(notifiers[i].name);
       } else {
         const reason = (results[i] as PromiseRejectedResult).reason;
-        failed.push(`${notifiers[i].name}: ${reason instanceof Error ? reason.message : reason}`);
+
+        failed.push(
+          `${notifiers[i].name}: ${
+            reason instanceof Error
+              ? reason.message
+              : reason
+          }`,
+        );
       }
     }
+
     if (failed.length > 0) {
-      await send('notify', 'fail', `失敗：${failed.join('; ')}`);
+      await send(
+        'notify',
+        'fail',
+        `失敗：${failed.join('; ')}`,
+      );
     } else {
-      await send('notify', 'ok', `已送出：${sent.join(', ')}`);
+      await send(
+        'notify',
+        'ok',
+        `已送出：${sent.join(', ')}`,
+      );
     }
+
     await send('done', 'ok', '測試完成');
   });
 });
+
 
 // -- Frontend --
 app.get('/', (c) => {
